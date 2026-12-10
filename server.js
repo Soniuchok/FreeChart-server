@@ -1,0 +1,371 @@
+// FreeChart server: Telegram alerts 24/7, account link via Telegram, sync, Twelve Data cache.
+// No dependencies. Node 18+.
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = +process.env.PORT || 8080;
+const BOT_TOKEN = process.env.BOT_TOKEN || '';
+const TD_KEY = process.env.TD_KEY || '';
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : path.join(__dirname, 'data'));
+const SITE_URL = process.env.SITE_URL || 'https://soniuchok.github.io/FreeChart/';
+const TG_API = (process.env.TG_API || 'https://api.telegram.org').replace(/\/$/, '');
+const TD_API = (process.env.TD_API || 'https://api.twelvedata.com').replace(/\/$/, '');
+const BN_API = (process.env.BN_API || 'https://data-api.binance.vision').replace(/\/$/, '');
+const FX_API = (process.env.FX_API || 'https://api.frankfurter.dev/v1').replace(/\/$/, '');
+const SIGNAL_KEY = process.env.SIGNAL_KEY || '';
+const CHANNEL_ID = process.env.CHANNEL_ID || '';
+const CHECK_MS = +process.env.CHECK_MS || 15000;
+const MAX_ALERTS = 200, MAX_SYNC = 2 * 1024 * 1024;
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+// ---------- storage ----------
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const FILE = path.join(DATA_DIR, 'data.json');
+let db = { accounts: {}, devices: {}, codes: {}, alerts: {}, sync: {}, signals: [] };
+try { db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; log('loaded', FILE); } catch (e) { log('new database at', FILE); }
+let saveT = null;
+function save() {
+  if (saveT) return;
+  saveT = setTimeout(() => {
+    saveT = null;
+    const tmp = FILE + '.tmp';
+    fs.writeFile(tmp, JSON.stringify(db), e => { if (e) return log('save error', e.message); fs.rename(tmp, FILE, () => {}); });
+  }, 800);
+}
+const rid = (n = 12) => crypto.randomBytes(n).toString('base64url');
+const accOf = uid => (typeof uid === 'string' && uid.length >= 16 && uid.length <= 80) ? db.devices[uid] || null : null;
+
+// ---------- i18n for bot messages ----------
+const T = {
+  uk: {
+    hello: 'Привіт! Це бот FreeChart. Він надсилає цінові алерти з сайту 24/7.\n\nЩоб підключити, відкрий сайт → ⚙️ Налаштування → «Підключити Telegram».\n',
+    linked: '✅ Telegram підключено до FreeChart. Алерти з сайту приходитимуть сюди навіть коли сайт закритий.',
+    badCode: 'Посилання застаріло. Натисни «Підключити Telegram» на сайті ще раз.',
+    fired: (s, lvl, p, up) => `🔔 ${s} ${up ? 'піднявся до' : 'опустився до'} ${lvl}\nЗараз: ${p}`,
+    none: 'Активних алертів немає. Додай їх на сайті в налаштуваннях.',
+    list: 'Активні алерти:',
+    help: 'Команди:\n/alerts — активні алерти\n/stop — відключити цей Telegram від сайту',
+    stopped: 'Telegram відключено. Алерти більше не надходитимуть.',
+    open: 'Відкрити FreeChart',
+  },
+  en: {
+    hello: 'Hi! This is the FreeChart bot. It sends your price alerts from the site 24/7.\n\nTo connect, open the site → ⚙️ Settings → “Connect Telegram”.\n',
+    linked: '✅ Telegram is connected to FreeChart. Alerts from the site will arrive here even when the site is closed.',
+    badCode: 'The link has expired. Tap “Connect Telegram” on the site again.',
+    fired: (s, lvl, p, up) => `🔔 ${s} ${up ? 'rose to' : 'fell to'} ${lvl}\nNow: ${p}`,
+    none: 'No active alerts. Add them on the site in Settings.',
+    list: 'Active alerts:',
+    help: 'Commands:\n/alerts — active alerts\n/stop — disconnect this Telegram from the site',
+    stopped: 'Telegram disconnected. Alerts will no longer arrive.',
+    open: 'Open FreeChart',
+  },
+};
+T.ru = {
+  ...T.en,
+  hello: 'Привет! Это бот FreeChart. Он присылает ценовые алерты с сайта 24/7.\n\nЧтобы подключить, открой сайт → ⚙️ Настройки → «Подключить Telegram».\n',
+  linked: '✅ Telegram подключён к FreeChart. Алерты с сайта будут приходить сюда, даже когда сайт закрыт.',
+  badCode: 'Ссылка устарела. Нажми «Подключить Telegram» на сайте ещё раз.',
+  fired: (s, lvl, p, up) => `🔔 ${s} ${up ? 'поднялся до' : 'опустился до'} ${lvl}\nСейчас: ${p}`,
+  none: 'Активных алертов нет. Добавь их на сайте в настройках.',
+  list: 'Активные алерты:',
+  help: 'Команды:\n/alerts — активные алерты\n/stop — отключить этот Telegram от сайта',
+  stopped: 'Telegram отключён. Алерты больше не будут приходить.',
+  open: 'Открыть FreeChart',
+};
+const tr = lang => T[lang] || T[(lang || '').slice(0, 2)] || (['ru', 'uk'].includes(lang) ? T[lang] : T.en);
+
+// ---------- symbols & formatting ----------
+const isSt = s => s.startsWith('S:');
+const isFx = s => s.includes('/');
+const label = s => isSt(s) ? s.slice(2) : isFx(s) ? s : s.replace(/(USDT|USDC|FDUSD|BTC|ETH|EUR|BNB)$/, '/$1');
+function fmt(p) {
+  if (p == null || !isFinite(p)) return '—';
+  const d = p < 0.01 ? 7 : p < 1 ? 5 : p < 20 ? 4 : 2;
+  return p.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }).replace(/,/g, ' ');
+}
+
+// ---------- HTTP helpers ----------
+async function getJSON(url, opt) {
+  const r = await fetch(url, { ...opt, signal: AbortSignal.timeout(15000) });
+  const t = await r.text();
+  let j; try { j = JSON.parse(t); } catch (e) { throw new Error('bad json ' + r.status); }
+  if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; e.body = j; throw e; }
+  return j;
+}
+
+// ---------- Twelve Data limiter + cache ----------
+const tdHits = [];
+async function tdSlot() {
+  for (;;) {
+    const now = Date.now();
+    while (tdHits.length && now - tdHits[0] > 61000) tdHits.shift();
+    if (tdHits.length < 7) { tdHits.push(now); return; }
+    await new Promise(r => setTimeout(r, 61000 - (now - tdHits[0]) + 50));
+  }
+}
+const tdCache = new Map(), tdWait = new Map();
+const TTL = { '1min': 55e3, '5min': 120e3, '15min': 300e3, '1h': 600e3, '4h': 1800e3, '1day': 3600e3, '1week': 6 * 3600e3 };
+async function td(pathName, params) {
+  if (!TD_KEY) { const e = new Error('no TD_KEY on server'); e.status = 503; throw e; }
+  const q = new URLSearchParams(params); q.sort();
+  const key = pathName + '?' + q;
+  const ttl = pathName === 'time_series' ? (TTL[params.interval] || 300e3) : pathName === 'symbol_search' ? 24 * 3600e3 : 60e3;
+  const c = tdCache.get(key);
+  if (c && Date.now() - c.t < ttl) return c.v;
+  if (tdWait.has(key)) return tdWait.get(key);
+  const p = (async () => {
+    try {
+      if (pathName !== 'symbol_search') await tdSlot();
+      q.set('apikey', TD_KEY);
+      const v = await getJSON(`${TD_API}/${pathName}?${q}`);
+      if (v && v.status === 'error') { if (c) return c.v; const e = new Error(v.message || 'Twelve Data error'); e.status = 502; e.body = v; throw e; }
+      tdCache.set(key, { t: Date.now(), v });
+      if (tdCache.size > 3000) tdCache.delete(tdCache.keys().next().value);
+      return v;
+    } finally { tdWait.delete(key); }
+  })();
+  tdWait.set(key, p);
+  return p;
+}
+
+// ---------- prices for alerts ----------
+async function prices(syms) {
+  const out = {};
+  const cr = syms.filter(s => !isFx(s) && !isSt(s)), other = syms.filter(s => isFx(s) || isSt(s));
+  if (cr.length) {
+    for (let i = 0; i < cr.length; i += 100) {
+      const chunk = cr.slice(i, i + 100);
+      try {
+        const j = await getJSON(`${BN_API}/api/v3/ticker/price?symbols=${encodeURIComponent(JSON.stringify(chunk))}`);
+        j.forEach(x => out[x.symbol] = +x.price);
+      } catch (e) {
+        for (const s of chunk) { try { const j = await getJSON(`${BN_API}/api/v3/ticker/price?symbol=${s}`); out[s] = +j.price; } catch (e2) {} }
+      }
+    }
+  }
+  if (other.length && TD_KEY) {
+    const names = other.map(s => isSt(s) ? s.slice(2) : s);
+    try {
+      let j = await td('price', { symbol: names.join(',') });
+      if (j && j.price != null && names.length === 1) j = { [names[0]]: j };
+      other.forEach((s, i) => { const v = j[names[i]]; if (v && v.price != null) out[s] = +v.price; });
+    } catch (e) { log('td price', e.message); }
+  } else if (other.length) {
+    for (const s of other.filter(isFx)) {
+      const [a, b] = s.split('/');
+      try { const j = await getJSON(`${FX_API}/latest?from=${a}&to=${b}`); if (j.rates && j.rates[b]) out[s] = +j.rates[b]; } catch (e) {}
+    }
+  }
+  return out;
+}
+
+let lastTdCheck = 0, checking = false;
+async function checkAlerts() {
+  if (checking) return; checking = true;
+  try {
+    const active = [];
+    for (const acc in db.alerts) for (const a of db.alerts[acc]) if (!a.fired) active.push([acc, a]);
+    if (!active.length) return;
+    let syms = [...new Set(active.map(x => x[1].sym))];
+    const tdTime = Date.now() - lastTdCheck > 60000;
+    if (!tdTime) syms = syms.filter(s => !isFx(s) && !isSt(s)); else if (syms.some(s => isFx(s) || isSt(s))) lastTdCheck = Date.now();
+    if (!syms.length) return;
+    const px = await prices(syms);
+    let changed = false;
+    for (const [acc, a] of active) {
+      const p = px[a.sym]; if (p == null) continue;
+      a.last = p;
+      const hit = a.dir === 'up' ? p >= a.price : p <= a.price;
+      if (!hit) continue;
+      a.fired = Date.now(); changed = true;
+      const A = db.accounts[acc];
+      if (A && A.chat) sendTg(A.chat, tr(A.lang).fired(label(a.sym), fmt(a.price), fmt(p), a.dir === 'up'), A.lang);
+    }
+    if (changed) save();
+  } catch (e) { log('check', e.message); } finally { checking = false; }
+}
+
+// ---------- Telegram ----------
+let botName = process.env.BOT_NAME || '';
+async function tg(method, body) {
+  return getJSON(`${TG_API}/bot${BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+}
+function sendTg(chat, text, lang) {
+  if (!BOT_TOKEN) return;
+  tg('sendMessage', { chat_id: chat, text, disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: tr(lang).open, url: SITE_URL }]] } })
+    .catch(e => {
+      log('send', chat, e.message);
+      if (e.status === 403) { for (const id in db.accounts) if (db.accounts[id].chat === chat) db.accounts[id].blocked = true; save(); }
+    });
+}
+async function onMessage(m) {
+  const chat = m.chat && m.chat.id, text = (m.text || '').trim();
+  if (!chat || !text) return;
+  const acc = 'tg' + chat;
+  const lang = (db.accounts[acc] && db.accounts[acc].lang) || (m.from && m.from.language_code) || 'uk';
+  const L = tr(lang);
+  if (text.startsWith('/start')) {
+    const code = text.split(/\s+/)[1];
+    if (!code) return sendTg(chat, L.hello + '\n' + L.help, lang);
+    const c = db.codes[code];
+    if (!c || c.exp < Date.now()) return sendTg(chat, L.badCode, lang);
+    delete db.codes[code];
+    const name = [m.from && m.from.first_name, m.from && m.from.last_name].filter(Boolean).join(' ') || (m.from && m.from.username) || 'Telegram';
+    const prevAcc = db.devices[c.uid];
+    db.accounts[acc] = { ...(db.accounts[acc] || { created: Date.now() }), chat, name, user: m.from && m.from.username || '', lang: c.lang || lang, blocked: false };
+    db.devices[c.uid] = acc;
+    // move alerts the device had under an older account
+    if (prevAcc && prevAcc !== acc && db.alerts[prevAcc]) { db.alerts[acc] = [...(db.alerts[acc] || []), ...db.alerts[prevAcc]].slice(-MAX_ALERTS); delete db.alerts[prevAcc]; }
+    save();
+    return sendTg(chat, tr(c.lang || lang).linked, c.lang || lang);
+  }
+  if (text.startsWith('/alerts')) {
+    const list = (db.alerts[acc] || []).filter(a => !a.fired);
+    return sendTg(chat, list.length ? L.list + '\n' + list.map(a => `• ${label(a.sym)} ${a.dir === 'up' ? '≥' : '≤'} ${fmt(a.price)}`).join('\n') : L.none, lang);
+  }
+  if (text.startsWith('/stop')) {
+    for (const uid in db.devices) if (db.devices[uid] === acc) delete db.devices[uid];
+    save();
+    return sendTg(chat, L.stopped, lang);
+  }
+  return sendTg(chat, L.help, lang);
+}
+let tgOffset = 0;
+async function poll() {
+  if (!BOT_TOKEN) return log('BOT_TOKEN is not set: Telegram is off');
+  try { const me = await tg('getMe'); botName = me.result.username; log('bot @' + botName); }
+  catch (e) { log('getMe failed', e.message); return setTimeout(poll, 30000); }
+  try { await tg('setMyCommands', { commands: [{ command: 'alerts', description: 'Active alerts' }, { command: 'stop', description: 'Disconnect' }] }); } catch (e) {}
+  for (;;) {
+    try {
+      const j = await getJSON(`${TG_API}/bot${BOT_TOKEN}/getUpdates?timeout=50&offset=${tgOffset}`, { signal: AbortSignal.timeout(65000) });
+      for (const u of j.result || []) { tgOffset = u.update_id + 1; if (u.message) await onMessage(u.message).catch(e => log('msg', e.message)); }
+    } catch (e) { log('poll', e.message); await new Promise(r => setTimeout(r, e.status === 409 ? 10000 : 3000)); }
+  }
+}
+
+// ---------- HTTP API ----------
+const ALLOW = (process.env.ALLOW_ORIGINS || '*').split(',').map(s => s.trim());
+function send(res, code, obj, req) {
+  const o = req && req.headers.origin;
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'access-control-allow-origin': ALLOW.includes('*') ? '*' : (ALLOW.includes(o) ? o : ALLOW[0]),
+    'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS',
+    'access-control-allow-headers': 'content-type',
+    'access-control-max-age': '86400',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(obj));
+}
+function body(req) {
+  return new Promise((ok, bad) => {
+    let n = 0; const ch = [];
+    req.on('data', d => { n += d.length; if (n > MAX_SYNC + 65536) { bad(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); } else ch.push(d); });
+    req.on('end', () => { try { ok(ch.length ? JSON.parse(Buffer.concat(ch).toString('utf8')) : {}); } catch (e) { bad(Object.assign(new Error('bad json'), { status: 400 })); } });
+    req.on('error', bad);
+  });
+}
+const SYM_RE = /^(S:[A-Z0-9.\-]{1,12}|[A-Z]{2,6}\/[A-Z]{2,6}|[A-Z0-9]{3,20})$/;
+const pubAlert = a => ({ id: a.id, sym: a.sym, price: a.price, dir: a.dir, created: a.created, fired: a.fired || null, last: a.last ?? null });
+
+const pubSig = x => ({ id: x.id, sym: x.sym, side: x.side, price: x.price, sl: x.sl, tp: x.tp, tf: x.tf, note: x.note, time: x.time });
+const routes = {
+  // forex/crypto bot posts signals here (header-less, key in body)
+  'POST /api/signal': async (q, b) => {
+    if (!SIGNAL_KEY || b.key !== SIGNAL_KEY) throw Object.assign(new Error('forbidden'), { status: 403 });
+    const sym = String(b.sym || '').toUpperCase(), side = b.side === 'sell' ? 'sell' : 'buy', price = +b.price;
+    if (!SYM_RE.test(sym) || !(price > 0)) throw Object.assign(new Error('bad signal'), { status: 400 });
+    const num = v => (v == null || v === '' || !isFinite(+v) || +v <= 0) ? null : +v;
+    const x = { id: rid(6), sym, side, price, sl: num(b.sl), tp: num(b.tp), tf: typeof b.tf === 'string' ? b.tf.slice(0, 4) : '', note: typeof b.note === 'string' ? b.note.slice(0, 200) : '', time: +b.time > 0 ? +b.time : Date.now() };
+    db.signals = [...(db.signals || []), x].slice(-500); save();
+    if (CHANNEL_ID && BOT_TOKEN) {
+      const t = `${side === 'buy' ? '🟢 BUY' : '🔴 SELL'} ${label(sym)}${x.tf ? ' · ' + x.tf : ''}\nВхід: ${fmt(price)}${x.sl ? '\nStop: ' + fmt(x.sl) : ''}${x.tp ? '\nTake: ' + fmt(x.tp) : ''}${x.note ? '\n' + x.note : ''}\n\nНе є фінансовою порадою.`;
+      tg('sendMessage', { chat_id: CHANNEL_ID, text: t, disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: '📈 FreeChart', url: SITE_URL + '?s=' + encodeURIComponent(sym) }]] } }).catch(e => log('channel', e.message));
+    }
+    return { ok: true, signal: pubSig(x) };
+  },
+  'GET /api/signals': async q => {
+    const sym = String(q.get('sym') || '').toUpperCase(), all = db.signals || [];
+    return { signals: (sym ? all.filter(x => x.sym === sym) : all).slice(-50).map(pubSig) };
+  },
+  'GET /api/health': async () => ({ ok: true, bot: botName || null, td: !!TD_KEY, time: Date.now() }),
+  'POST /api/link': async (q, b) => {
+    const uid = b.uid; if (typeof uid !== 'string' || uid.length < 16 || uid.length > 80) throw Object.assign(new Error('bad uid'), { status: 400 });
+    if (!BOT_TOKEN || !botName) throw Object.assign(new Error('bot is not configured'), { status: 503 });
+    for (const k in db.codes) if (db.codes[k].exp < Date.now()) delete db.codes[k];
+    const code = rid(9);
+    db.codes[code] = { uid, exp: Date.now() + 20 * 60e3, lang: typeof b.lang === 'string' ? b.lang.slice(0, 5) : 'uk' };
+    save();
+    return { code, url: `https://t.me/${botName}?start=${code}` };
+  },
+  'GET /api/me': async q => {
+    const acc = accOf(q.get('uid')); const A = acc && db.accounts[acc];
+    return A ? { linked: true, name: A.name, user: A.user, blocked: !!A.blocked } : { linked: false, bot: botName || null };
+  },
+  'POST /api/unlink': async (q, b) => { if (accOf(b.uid)) { delete db.devices[b.uid]; save(); } return { ok: true }; },
+  'POST /api/lang': async (q, b) => { const acc = accOf(b.uid); if (acc && db.accounts[acc] && typeof b.lang === 'string') { db.accounts[acc].lang = b.lang.slice(0, 5); save(); } return { ok: true }; },
+  'GET /api/alerts': async q => {
+    const acc = accOf(q.get('uid')); if (!acc) throw Object.assign(new Error('not linked'), { status: 401 });
+    return { alerts: (db.alerts[acc] || []).map(pubAlert) };
+  },
+  'POST /api/alerts': async (q, b) => {
+    const acc = accOf(b.uid); if (!acc) throw Object.assign(new Error('not linked'), { status: 401 });
+    const sym = String(b.sym || ''), price = +b.price, dir = b.dir === 'down' ? 'down' : 'up';
+    if (!SYM_RE.test(sym) || !(price > 0) || !isFinite(price)) throw Object.assign(new Error('bad alert'), { status: 400 });
+    const list = db.alerts[acc] = db.alerts[acc] || [];
+    if (list.length >= MAX_ALERTS) { const i = list.findIndex(a => a.fired); if (i >= 0) list.splice(i, 1); else throw Object.assign(new Error('too many alerts'), { status: 429 }); }
+    const a = { id: typeof b.id === 'string' && /^[\w-]{4,40}$/.test(b.id) ? b.id : rid(6), sym, price, dir, created: Date.now(), fired: null };
+    const j = list.findIndex(x => x.id === a.id); if (j >= 0) list[j] = a; else list.push(a);
+    save(); setTimeout(checkAlerts, 300);
+    return { alert: pubAlert(a) };
+  },
+  'DELETE /api/alerts': async (q, b) => {
+    const acc = accOf(b.uid || q.get('uid')); if (!acc) throw Object.assign(new Error('not linked'), { status: 401 });
+    const id = b.id || q.get('id');
+    db.alerts[acc] = (db.alerts[acc] || []).filter(a => id === '*fired' ? !a.fired : a.id !== id); save();
+    return { ok: true };
+  },
+  'GET /api/sync': async q => {
+    const acc = accOf(q.get('uid')); if (!acc) throw Object.assign(new Error('not linked'), { status: 401 });
+    const s = db.sync[acc]; return s ? { ts: s.ts, data: s.data } : { ts: 0, data: null };
+  },
+  'PUT /api/sync': async (q, b) => {
+    const acc = accOf(b.uid); if (!acc) throw Object.assign(new Error('not linked'), { status: 401 });
+    const ts = +b.ts; if (!(ts > 0) || !b.data || typeof b.data !== 'object') throw Object.assign(new Error('bad sync'), { status: 400 });
+    if (JSON.stringify(b.data).length > MAX_SYNC) throw Object.assign(new Error('too large'), { status: 413 });
+    const cur = db.sync[acc];
+    if (cur && cur.ts > ts && !b.force) return { ok: false, ts: cur.ts, data: cur.data, newer: true };
+    db.sync[acc] = { ts, data: b.data }; save();
+    return { ok: true, ts };
+  },
+};
+
+const server = http.createServer(async (req, res) => {
+  try {
+    if (req.method === 'OPTIONS') return send(res, 204, {}, req);
+    const u = new URL(req.url, 'http://x');
+    if (req.method === 'GET' && u.pathname === '/') { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('FreeChart server is running. Site: ' + SITE_URL); }
+    if (req.method === 'GET' && u.pathname.startsWith('/api/td/')) {
+      const p = u.pathname.slice(8);
+      if (!['time_series', 'quote', 'price', 'symbol_search'].includes(p)) return send(res, 404, { error: 'not found' }, req);
+      const params = {}; for (const [k, v] of u.searchParams) if (['symbol', 'interval', 'outputsize', 'timezone'].includes(k)) params[k] = String(v).slice(0, 400);
+      if (params.outputsize) params.outputsize = String(Math.min(5000, Math.max(1, +params.outputsize || 30)));
+      return send(res, 200, await td(p, params), req);
+    }
+    const h = routes[req.method + ' ' + u.pathname];
+    if (!h) return send(res, 404, { error: 'not found' }, req);
+    const b = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await body(req) : {};
+    send(res, 200, await h(u.searchParams, b), req);
+  } catch (e) {
+    send(res, e.status || 500, { error: e.message, ...(e.body && e.body.message ? { message: e.body.message } : {}) }, req);
+  }
+});
+server.listen(PORT, () => log('listening on', PORT, '| data', DATA_DIR, '| td', !!TD_KEY));
+setInterval(checkAlerts, CHECK_MS);
+poll();
+process.on('SIGTERM', () => { try { fs.writeFileSync(FILE, JSON.stringify(db)); } catch (e) {} process.exit(0); });

@@ -1,0 +1,13 @@
+{
+  "name": "freechart-server",
+  "version": "1.0.0",
+  "description": "FreeChart server: Telegram price alerts 24/7, sync between devices, Twelve Data cache",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
