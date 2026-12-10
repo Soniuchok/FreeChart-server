@@ -16,6 +16,7 @@ const TG_API = (process.env.TG_API || 'https://api.telegram.org').replace(/\/$/,
 const TD_API = (process.env.TD_API || 'https://api.twelvedata.com').replace(/\/$/, '');
 const BN_API = (process.env.BN_API || 'https://data-api.binance.vision').replace(/\/$/, '');
 const FX_API = (process.env.FX_API || 'https://api.frankfurter.dev/v1').replace(/\/$/, '');
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const SIGNAL_KEY = process.env.SIGNAL_KEY || '';
 const CHANNEL_ID = process.env.CHANNEL_ID || '';
 const CHECK_MS = +process.env.CHECK_MS || 15000;
@@ -26,7 +27,7 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 // ---------- storage ----------
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const FILE = path.join(DATA_DIR, 'data.json');
-let db = { accounts: {}, devices: {}, codes: {}, alerts: {}, sync: {}, signals: [] };
+let db = { accounts: {}, devices: {}, codes: {}, alerts: {}, sync: {}, signals: [], tgmap: {}, gmap: {} };
 try { db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; log('loaded', FILE); } catch (e) { log('new database at', FILE); }
 let saveT = null;
 function save() {
@@ -36,6 +37,14 @@ function save() {
     const tmp = FILE + '.tmp';
     fs.writeFile(tmp, JSON.stringify(db), e => { if (e) return log('save error', e.message); fs.rename(tmp, FILE, () => {}); });
   }, 800);
+}
+const accByChat = chat => (db.tgmap && db.tgmap[chat]) || ('tg' + chat);
+function moveData(from, to) {
+  if (!from || from === to) return;
+  if (db.alerts[from]) { db.alerts[to] = [...(db.alerts[to] || []), ...db.alerts[from]].slice(-MAX_ALERTS); delete db.alerts[from]; }
+  if (db.sync[from] && (!db.sync[to] || db.sync[from].ts > db.sync[to].ts)) db.sync[to] = db.sync[from];
+  delete db.sync[from];
+  for (const u in db.devices) if (db.devices[u] === from) db.devices[u] = to;
 }
 const rid = (n = 12) => crypto.randomBytes(n).toString('base64url');
 const accOf = uid => (typeof uid === 'string' && uid.length >= 16 && uid.length <= 80) ? db.devices[uid] || null : null;
@@ -206,7 +215,7 @@ function sendTg(chat, text, lang) {
 async function onMessage(m) {
   const chat = m.chat && m.chat.id, text = (m.text || '').trim();
   if (!chat || !text) return;
-  const acc = 'tg' + chat;
+  const acc = accByChat(chat);
   const lang = (db.accounts[acc] && db.accounts[acc].lang) || (m.from && m.from.language_code) || 'uk';
   const L = tr(lang);
   if (text.startsWith('/start')) {
@@ -217,10 +226,19 @@ async function onMessage(m) {
     delete db.codes[code];
     const name = [m.from && m.from.first_name, m.from && m.from.last_name].filter(Boolean).join(' ') || (m.from && m.from.username) || 'Telegram';
     const prevAcc = db.devices[c.uid];
-    db.accounts[acc] = { ...(db.accounts[acc] || { created: Date.now() }), chat, name, user: m.from && m.from.username || '', lang: c.lang || lang, blocked: false };
-    db.devices[c.uid] = acc;
-    // move alerts the device had under an older account
-    if (prevAcc && prevAcc !== acc && db.alerts[prevAcc]) { db.alerts[acc] = [...(db.alerts[acc] || []), ...db.alerts[prevAcc]].slice(-MAX_ALERTS); delete db.alerts[prevAcc]; }
+    db.tgmap = db.tgmap || {};
+    let target = db.tgmap[chat] || null;
+    if (!target) target = (prevAcc && db.accounts[prevAcc] && !db.accounts[prevAcc].chat) ? prevAcc : 'tg' + chat;
+    // a Google-only account on this device joins the Telegram account
+    if (prevAcc && prevAcc !== target) {
+      const P = db.accounts[prevAcc];
+      if (P && P.google && !(db.accounts[target] && db.accounts[target].google)) { db.accounts[target] = { ...(db.accounts[target] || {}), google: P.google }; db.gmap[P.google.sub] = target; }
+      moveData(prevAcc, target); if (P && !P.chat) delete db.accounts[prevAcc];
+    }
+    const T0 = db.accounts[target] || { created: Date.now() };
+    db.accounts[target] = { ...T0, chat, name: T0.google && T0.name ? T0.name : name, tgName: name, user: m.from && m.from.username || '', lang: c.lang || lang, blocked: false };
+    db.tgmap[chat] = target;
+    db.devices[c.uid] = target;
     save();
     return sendTg(chat, tr(c.lang || lang).linked, c.lang || lang);
   }
@@ -229,7 +247,9 @@ async function onMessage(m) {
     return sendTg(chat, list.length ? L.list + '\n' + list.map(a => `• ${label(a.sym)} ${a.dir === 'up' ? '≥' : '≤'} ${fmt(a.price)}`).join('\n') : L.none, lang);
   }
   if (text.startsWith('/stop')) {
-    for (const uid in db.devices) if (db.devices[uid] === acc) delete db.devices[uid];
+    if (db.accounts[acc]) { delete db.accounts[acc].chat; }
+    delete db.tgmap[chat];
+    if (!(db.accounts[acc] && db.accounts[acc].google)) for (const uid in db.devices) if (db.devices[uid] === acc) delete db.devices[uid];
     save();
     return sendTg(chat, L.stopped, lang);
   }
@@ -306,7 +326,24 @@ const routes = {
   },
   'GET /api/me': async q => {
     const acc = accOf(q.get('uid')); const A = acc && db.accounts[acc];
-    return A ? { linked: true, name: A.name, user: A.user, blocked: !!A.blocked } : { linked: false, bot: botName || null };
+    return A ? { linked: true, name: A.name, user: A.user, tg: !!A.chat, google: A.google ? A.google.email : null, blocked: !!A.blocked, bot: botName || null, gid: GOOGLE_CLIENT_ID || null } : { linked: false, bot: botName || null, gid: GOOGLE_CLIENT_ID || null };
+  },
+  'POST /api/google': async (q, b) => {
+    if (!GOOGLE_CLIENT_ID) throw Object.assign(new Error('google is not configured'), { status: 503 });
+    const uid = b.uid; if (typeof uid !== 'string' || uid.length < 16 || uid.length > 80) throw Object.assign(new Error('bad uid'), { status: 400 });
+    if (typeof b.credential !== 'string' || b.credential.length > 5000) throw Object.assign(new Error('bad credential'), { status: 400 });
+    let t; try { t = await getJSON((process.env.G_TOKENINFO || 'https://oauth2.googleapis.com/tokeninfo') + '?id_token=' + encodeURIComponent(b.credential)); } catch (e) { throw Object.assign(new Error('invalid google token'), { status: 401 }); }
+    if (t.aud !== GOOGLE_CLIENT_ID || !['accounts.google.com', 'https://accounts.google.com'].includes(t.iss) || +t.exp * 1000 < Date.now() || !t.sub) throw Object.assign(new Error('invalid google token'), { status: 401 });
+    const g = { sub: t.sub, email: t.email || '', name: t.name || t.given_name || t.email || 'Google' };
+    db.gmap = db.gmap || {};
+    const cur = accOf(uid), ex = db.gmap[g.sub];
+    let acc;
+    if (ex && db.accounts[ex]) { acc = ex; if (cur && cur !== ex) { const C = db.accounts[cur]; if (C && C.chat && !db.accounts[ex].chat) { db.accounts[ex].chat = C.chat; db.tgmap[C.chat] = ex; } moveData(cur, ex); if (C) delete db.accounts[cur]; } }
+    else if (cur && db.accounts[cur]) { acc = cur; }
+    else { acc = 'g' + g.sub; db.accounts[acc] = { created: Date.now(), name: g.name, lang: typeof b.lang === 'string' ? b.lang.slice(0, 5) : 'uk' }; }
+    db.accounts[acc].google = g; if (!db.accounts[acc].name) db.accounts[acc].name = g.name;
+    db.gmap[g.sub] = acc; db.devices[uid] = acc; save();
+    return { ok: true, name: db.accounts[acc].name, email: g.email };
   },
   'POST /api/unlink': async (q, b) => { if (accOf(b.uid)) { delete db.devices[b.uid]; save(); } return { ok: true }; },
   'POST /api/lang': async (q, b) => { const acc = accOf(b.uid); if (acc && db.accounts[acc] && typeof b.lang === 'string') { db.accounts[acc].lang = b.lang.slice(0, 5); save(); } return { ok: true }; },
