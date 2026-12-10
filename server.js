@@ -9,7 +9,8 @@ const crypto = require('crypto');
 const PORT = +process.env.PORT || 8080;
 const BOT_TOKEN = process.env.BOT_TOKEN || '';
 const TD_KEY = process.env.TD_KEY || '';
-const DATA_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : path.join(__dirname, 'data'));
+const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';
+const DATA_DIR = process.env.DATA_DIR || VOLUME || (fs.existsSync('/data') ? '/data' : path.join(__dirname, 'data'));
 const SITE_URL = process.env.SITE_URL || 'https://soniuchok.github.io/FreeChart/';
 const TG_API = (process.env.TG_API || 'https://api.telegram.org').replace(/\/$/, '');
 const TD_API = (process.env.TD_API || 'https://api.twelvedata.com').replace(/\/$/, '');
@@ -293,7 +294,7 @@ const routes = {
     const sym = String(q.get('sym') || '').toUpperCase(), all = db.signals || [];
     return { signals: (sym ? all.filter(x => x.sym === sym) : all).slice(-50).map(pubSig) };
   },
-  'GET /api/health': async () => ({ ok: true, bot: botName || null, td: !!TD_KEY, time: Date.now() }),
+  'GET /api/health': async () => ({ ok: true, bot: botName || null, td: !!TD_KEY, volume: VOLUME || null, data: DATA_DIR, time: Date.now() }),
   'POST /api/link': async (q, b) => {
     const uid = b.uid; if (typeof uid !== 'string' || uid.length < 16 || uid.length > 80) throw Object.assign(new Error('bad uid'), { status: 400 });
     if (!BOT_TOKEN || !botName) throw Object.assign(new Error('bot is not configured'), { status: 503 });
