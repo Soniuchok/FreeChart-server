@@ -27,7 +27,7 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 // ---------- storage ----------
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const FILE = path.join(DATA_DIR, 'data.json');
-let db = { accounts: {}, devices: {}, codes: {}, alerts: {}, sync: {}, signals: [], tgmap: {}, gmap: {} };
+let db = { accounts: {}, devices: {}, codes: {}, alerts: {}, sync: {}, signals: [], tgmap: {}, gmap: {}, shares: {} };
 try { db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; log('loaded', FILE); } catch (e) { log('new database at', FILE); }
 let saveT = null;
 function save() {
@@ -309,6 +309,20 @@ const routes = {
       tg('sendMessage', { chat_id: CHANNEL_ID, text: t, disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: '📈 FreeChart', url: SITE_URL + '?s=' + encodeURIComponent(sym) }]] } }).catch(e => log('channel', e.message));
     }
     return { ok: true, signal: pubSig(x) };
+  },
+  'POST /api/share': async (q, b) => {
+    const d = b && b.data; if (!d || typeof d !== 'object') throw Object.assign(new Error('bad share'), { status: 400 });
+    const js = JSON.stringify(d); if (js.length > 400000) throw Object.assign(new Error('too large'), { status: 413 });
+    db.shares = db.shares || {};
+    const keys = Object.keys(db.shares); if (keys.length >= 20000) { keys.sort((a, b) => db.shares[a].t - db.shares[b].t).slice(0, 2000).forEach(k => delete db.shares[k]); }
+    let id; do { id = rid(6); } while (db.shares[id]);
+    db.shares[id] = { t: Date.now(), d }; save();
+    return { id };
+  },
+  'GET /api/share': async q => {
+    const s = db.shares && db.shares[String(q.get('id') || '')];
+    if (!s) throw Object.assign(new Error('not found'), { status: 404 });
+    return { data: s.d, t: s.t };
   },
   'GET /api/signals': async q => {
     const sym = String(q.get('sym') || '').toUpperCase(), all = db.signals || [];
