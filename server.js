@@ -19,6 +19,9 @@ const FX_API = (process.env.FX_API || 'https://api.frankfurter.dev/v1').replace(
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const SIGNAL_KEY = process.env.SIGNAL_KEY || '';
 const CHANNEL_ID = process.env.CHANNEL_ID || '';
+const POST_TIMES = (process.env.POST_TIMES || '09:00,19:00').split(',').map(x => x.trim()).filter(x => /^\d{2}:\d{2}$/.test(x));
+const POST_TZ = process.env.POST_TZ || 'Europe/Kyiv';
+let POSTS = []; try { POSTS = require('./posts.js'); } catch (e) { console.log('posts.js not found'); }
 const CHECK_MS = +process.env.CHECK_MS || 15000;
 const MAX_ALERTS = 200, MAX_SYNC = 2 * 1024 * 1024;
 
@@ -218,6 +221,7 @@ async function onMessage(m) {
   const acc = accByChat(chat);
   const lang = (db.accounts[acc] && db.accounts[acc].lang) || (m.from && m.from.language_code) || 'uk';
   const L = tr(lang);
+  if (text.startsWith('/') && await ownerCmd(chat, text)) return;
   if (text.startsWith('/start')) {
     const code = text.split(/\s+/)[1];
     if (!code) return sendTg(chat, L.hello + '\n' + L.help, lang);
@@ -264,10 +268,114 @@ async function poll() {
   for (;;) {
     try {
       const j = await getJSON(`${TG_API}/bot${BOT_TOKEN}/getUpdates?timeout=50&offset=${tgOffset}`, { signal: AbortSignal.timeout(65000) });
-      for (const u of j.result || []) { tgOffset = u.update_id + 1; if (u.message) await onMessage(u.message).catch(e => log('msg', e.message)); }
+      for (const u of j.result || []) { tgOffset = u.update_id + 1; if (u.message) await onMessage(u.message).catch(e => log('msg', e.message)); if (u.callback_query) await onCallback(u.callback_query).catch(e => log('cb', e.message)); }
     } catch (e) { log('poll', e.message); await new Promise(r => setTimeout(r, e.status === 409 ? 10000 : 3000)); }
   }
 }
+
+
+// ---------- channel autoposting ----------
+const CH = () => (db.ch = { owner: null, auto: false, paused: false, idx: 0, done: {}, drafts: {}, ...(db.ch || {}) });
+const MONTHS = ['січня', 'лютого', 'березня', 'квітня', 'травня', 'червня', 'липня', 'серпня', 'вересня', 'жовтня', 'листопада', 'грудня'];
+function kyivNow() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: POST_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date()).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour === '24' ? '00' : p.hour}:${p.minute}`, d: +p.day, m: +p.month };
+}
+const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function money(v, cur) {
+  if (v == null || !isFinite(v)) return '—';
+  const d = v >= 1000 ? 0 : v >= 20 ? 2 : 4;
+  return (cur || '') + v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }).replace(/,/g, ' ');
+}
+const pct = v => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2).replace('.', ',') + '%';
+async function marketPost() {
+  const n = kyivNow(), rows = [];
+  try {
+    const j = await getJSON(`${BN_API}/api/v3/ticker/24hr?symbols=${encodeURIComponent(JSON.stringify(['BTCUSDT', 'ETHUSDT']))}`);
+    for (const x of j) {
+      const nm = x.symbol === 'BTCUSDT' ? '₿ <b>BTC/USDT</b>' : '◆ <b>ETH/USDT</b>';
+      rows.push(`${nm} — ${money(+x.lastPrice, '$')} (${pct(+x.priceChangePercent)} за добу)\nДіапазон доби: ${money(+x.lowPrice, '$')} – ${money(+x.highPrice, '$')}`);
+    }
+  } catch (e) { log('market crypto', e.message); }
+  if (TD_KEY) {
+    try {
+      const q = await td('quote', { symbol: 'EUR/USD,XAU/USD' });
+      for (const [sym, nm, cur] of [['EUR/USD', '💶 <b>EUR/USD</b>', ''], ['XAU/USD', '🥇 <b>Золото XAU/USD</b>', '$']]) {
+        const x = q && q[sym]; if (!x || x.close == null) continue;
+        const c = +x.close, pc = +x.percent_change;
+        rows.push(`${nm} — ${sym === 'EUR/USD' ? c.toFixed(4) : money(c, cur)} (${pct(pc)} за добу)`);
+      }
+    } catch (e) { log('market fx', e.message); }
+  }
+  if (!rows.length) return null;
+  return `☀️ <b>Ранковий огляд · ${n.d} ${MONTHS[n.m - 1]}</b>\n\n${rows.join('\n\n')}\n\n📈 Графіки з індикаторами, свої рівні й алерти в Telegram — на <a href="${SITE_URL}grafik-btc-usdt.html">графіку BTC</a>.\n\n🌐 <a href="${SITE_URL}">FreeChart</a>\n<i>Не є фінансовою порадою.</i>`;
+}
+function libPost() {
+  if (!POSTS.length) return null;
+  const c = CH(), p = POSTS[c.idx % POSTS.length]; c.idx = (c.idx + 1) % POSTS.length; save();
+  return p.text.replace(/\{SITE\}/g, SITE_URL);
+}
+async function publish(text) {
+  if (!CHANNEL_ID || !BOT_TOKEN) throw new Error('CHANNEL_ID not set');
+  await tg('sendMessage', { chat_id: CHANNEL_ID, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+}
+async function deliver(text, label, force) {
+  if (!text) return;
+  const c = CH();
+  if (c.auto && !force) { try { await publish(text); log('posted', label); } catch (e) { log('post failed', e.message); if (c.owner) tg('sendMessage', { chat_id: c.owner, text: '⚠️ Не вдалося опублікувати: ' + e.message }).catch(() => {}); } return; }
+  if (!c.owner) return log('no owner for draft', label);
+  const id = rid(5); c.drafts[id] = { text, t: Date.now() };
+  for (const k of Object.keys(c.drafts)) if (Date.now() - c.drafts[k].t > 3 * 86400e3) delete c.drafts[k];
+  save();
+  await tg('sendMessage', { chat_id: c.owner, text: `📝 <b>Чернетка для каналу</b> (${esc(label)})\n➖➖➖➖➖\n` + text, parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+    reply_markup: { inline_keyboard: [[{ text: '✅ Опублікувати', callback_data: 'pub:' + id }, { text: '⏭ Пропустити', callback_data: 'skip:' + id }]] } }).catch(e => log('draft', e.message));
+}
+let slotBusy = false;
+async function slotTick() {
+  if (slotBusy || !BOT_TOKEN || !CHANNEL_ID) return; const c = CH(); if (c.paused) return;
+  const n = kyivNow();
+  for (let i = 0; i < POST_TIMES.length; i++) {
+    const t = POST_TIMES[i], key = n.date + ' ' + t;
+    if (c.done[key]) continue;
+    const [h, m] = t.split(':').map(Number), [nh, nm] = n.hm.split(':').map(Number), diff = (nh * 60 + nm) - (h * 60 + m);
+    if (diff < 0 || diff > 30) continue;
+    c.done[key] = true; for (const k of Object.keys(c.done)) if (k.slice(0, 10) < n.date.slice(0, 8) + '01' && Object.keys(c.done).length > 200) delete c.done[k];
+    save(); slotBusy = true;
+    try { const text = i === 0 ? await marketPost() : libPost(); await deliver(text, i === 0 ? 'ранковий огляд ' + t : 'пост ' + t); }
+    catch (e) { log('slot', e.message); } finally { slotBusy = false; }
+  }
+}
+async function onCallback(q) {
+  const c = CH(), chat = q.message && q.message.chat && q.message.chat.id, data = q.data || '';
+  const ans = text => tg('answerCallbackQuery', { callback_query_id: q.id, text }).catch(() => {});
+  if (!c.owner || chat !== c.owner) return ans('⛔');
+  const [act, id] = data.split(':'), d = c.drafts[id];
+  if (!d) { ans('Чернетка застаріла'); return tg('editMessageReplyMarkup', { chat_id: chat, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {}); }
+  delete c.drafts[id]; save();
+  let note = '⏭ Пропущено';
+  if (act === 'pub') { try { await publish(d.text); note = '✅ Опубліковано'; } catch (e) { note = '⚠️ Помилка: ' + e.message; } }
+  ans(note);
+  tg('editMessageReplyMarkup', { chat_id: chat, message_id: q.message.message_id, reply_markup: { inline_keyboard: [[{ text: note, callback_data: 'noop:0' }]] } }).catch(() => {});
+}
+async function ownerCmd(chat, text) {
+  const c = CH(), cmd = text.split(/\s+/)[0].split('@')[0];
+  if (cmd === '/admin') {
+    if (!SIGNAL_KEY || text.split(/\s+/)[1] !== SIGNAL_KEY) { sendTg(chat, '⛔ Невірний ключ.'); return true; }
+    c.owner = chat; save();
+    sendTg(chat, `✅ Ти власник каналу.\n\nРежим: ${c.auto ? 'автопублікація' : 'чернетки на підтвердження'}.\nРозклад: ${POST_TIMES.join(', ')} (${POST_TZ}).\n\nКоманди:\n/status — стан\n/market — ранковий огляд зараз\n/next — наступний пост зараз\n/auto — публікувати без підтвердження\n/manual — надсилати чернетки мені\n/pause — зупинити розклад\n/resume — увімкнути розклад`);
+    return true;
+  }
+  if (!c.owner || chat !== c.owner) return false;
+  if (cmd === '/status') { sendTg(chat, `Режим: ${c.auto ? 'автопублікація' : 'чернетки'}${c.paused ? ' (на паузі)' : ''}\nРозклад: ${POST_TIMES.join(', ')} (${POST_TZ})\nКанал: ${CHANNEL_ID || 'не задано'}\nНаступний пост з бібліотеки: ${POSTS.length ? (c.idx % POSTS.length) + 1 : 0} з ${POSTS.length}`); return true; }
+  if (cmd === '/market') { const t = await marketPost(); if (!t) sendTg(chat, '⚠️ Не вдалося отримати ціни'); else await deliver(t, 'ранковий огляд', true); return true; }
+  if (cmd === '/next') { await deliver(libPost(), 'пост з бібліотеки', true); return true; }
+  if (cmd === '/auto') { c.auto = true; save(); sendTg(chat, '🤖 Автопублікація увімкнена: пости виходитимуть у канал за розкладом без підтвердження.'); return true; }
+  if (cmd === '/manual') { c.auto = false; save(); sendTg(chat, '📝 Чернетки: перед публікацією я надсилатиму пост тобі на підтвердження.'); return true; }
+  if (cmd === '/pause') { c.paused = true; save(); sendTg(chat, '⏸ Розклад на паузі.'); return true; }
+  if (cmd === '/resume') { c.paused = false; save(); sendTg(chat, '▶️ Розклад увімкнено.'); return true; }
+  return false;
+}
+setInterval(slotTick, 30000); setTimeout(slotTick, 5000);
 
 // ---------- HTTP API ----------
 const ALLOW = (process.env.ALLOW_ORIGINS || '*').split(',').map(s => s.trim());
