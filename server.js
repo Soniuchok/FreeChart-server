@@ -15,6 +15,7 @@ const SITE_URL = process.env.SITE_URL || 'https://soniuchok.github.io/FreeChart/
 const TG_API = (process.env.TG_API || 'https://api.telegram.org').replace(/\/$/, '');
 const TD_API = (process.env.TD_API || 'https://api.twelvedata.com').replace(/\/$/, '');
 const BN_API = (process.env.BN_API || 'https://data-api.binance.vision').replace(/\/$/, '');
+const CAL_API = process.env.CAL_API || 'https://nfs.faireconomy.media/ff_calendar_thisweek.json';
 const FX_API = (process.env.FX_API || 'https://api.frankfurter.dev/v1').replace(/\/$/, '');
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const SIGNAL_KEY = process.env.SIGNAL_KEY || '';
@@ -208,6 +209,7 @@ async function tg(method, body) {
   return getJSON(`${TG_API}/bot${BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
 }
 function sendTg(chat, text, lang) {
+  if (!lang) { const a = Object.values(db.accounts).find(x => x.chat === chat); lang = (a && a.lang) || 'uk'; }
   if (!BOT_TOKEN) return;
   tg('sendMessage', { chat_id: chat, text, disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: tr(lang).open, url: SITE_URL }]] } })
     .catch(e => {
@@ -278,8 +280,8 @@ async function poll() {
 const CH = () => (db.ch = { owner: null, auto: false, paused: false, idx: 0, done: {}, drafts: {}, ...(db.ch || {}) });
 const MONTHS = ['січня', 'лютого', 'березня', 'квітня', 'травня', 'червня', 'липня', 'серпня', 'вересня', 'жовтня', 'листопада', 'грудня'];
 function kyivNow() {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: POST_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date()).map(x => [x.type, x.value]));
-  return { date: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour === '24' ? '00' : p.hour}:${p.minute}`, d: +p.day, m: +p.month };
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: POST_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false }).formatToParts(new Date()).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour === '24' ? '00' : p.hour}:${p.minute}`, d: +p.day, m: +p.month, wd: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday) };
 }
 const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 function money(v, cur) {
@@ -309,6 +311,57 @@ async function marketPost() {
   }
   if (!rows.length) return null;
   return `☀️ <b>Ранковий огляд · ${n.d} ${MONTHS[n.m - 1]}</b>\n\n${rows.join('\n\n')}\n\n📈 Графіки з індикаторами, свої рівні й алерти в Telegram — на <a href="${SITE_URL}grafik-btc-usdt.html">графіку BTC</a>.\n\n🌐 <a href="${SITE_URL}">FreeChart</a>\n<i>Не є фінансовою порадою.</i>`;
+}
+const WD = ['Нд', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+const EVT = { 'FOMC Statement': 'Рішення ФРС щодо ставки', 'Federal Funds Rate': 'Ставка ФРС', 'FOMC Press Conference': 'Пресконференція ФРС', 'CPI m/m': 'Інфляція CPI м/м', 'CPI y/y': 'Інфляція CPI р/р', 'Core CPI m/m': 'Базова інфляція CPI м/м', 'Non-Farm Employment Change': 'Зайнятість NFP', 'Unemployment Rate': 'Рівень безробіття', 'Average Hourly Earnings m/m': 'Середня погодинна зарплата', 'Main Refinancing Rate': 'Ставка ЄЦБ', 'Monetary Policy Statement': 'Рішення щодо монетарної політики', 'ECB Press Conference': 'Пресконференція ЄЦБ', 'Advance GDP q/q': 'ВВП (попередні дані)', 'Retail Sales m/m': 'Роздрібні продажі', 'Core Retail Sales m/m': 'Базові роздрібні продажі', 'Core PCE Price Index m/m': 'Базовий індекс цін PCE', 'ISM Manufacturing PMI': 'PMI виробництва (ISM)', 'ISM Services PMI': 'PMI послуг (ISM)', 'PPI m/m': 'Ціни виробників PPI', 'Core PPI m/m': 'Базові ціни виробників PPI', 'Official Bank Rate': 'Ставка Банку Англії', 'JOLTS Job Openings': 'Вакансії JOLTS', 'Unemployment Claims': 'Заявки на допомогу з безробіття' };
+const evName = t => EVT[t] || (/Powell|Fed Chair/i.test(t) ? 'Виступ голови ФРС' : /Lagarde/i.test(t) ? 'Виступ голови ЄЦБ' : t);
+const FLAG = { USD: '🇺🇸', EUR: '🇪🇺', GBP: '🇬🇧', JPY: '🇯🇵', CHF: '🇨🇭', CAD: '🇨🇦', AUD: '🇦🇺', CNY: '🇨🇳' };
+async function weekStats() {
+  const out = [];
+  for (const [sym, nm] of [['BTCUSDT', '₿ <b>BTC/USDT</b>'], ['ETHUSDT', '◆ <b>ETH/USDT</b>']]) {
+    try {
+      const k = await getJSON(`${BN_API}/api/v3/klines?symbol=${sym}&interval=1d&limit=8`);
+      const last = +k[k.length - 1][4], base = +k[0][4], wk = k.slice(1);
+      out.push({ nm, cur: '$', last, ch: (last / base - 1) * 100, hi: Math.max(...wk.map(x => +x[2])), lo: Math.min(...wk.map(x => +x[3])) });
+    } catch (e) { log('week crypto', e.message); }
+  }
+  if (TD_KEY) for (const [sym, nm, cur] of [['EUR/USD', '💶 <b>EUR/USD</b>', ''], ['XAU/USD', '🥇 <b>Золото XAU/USD</b>', '$']]) {
+    try {
+      const j = await td('time_series', { symbol: sym, interval: '1day', outputsize: '6' }), v = (j.values || []).map(x => ({ c: +x.close, h: +x.high, l: +x.low }));
+      if (v.length < 6) continue;
+      const wk = v.slice(0, 5);
+      out.push({ nm, cur, fx: sym === 'EUR/USD', last: v[0].c, ch: (v[0].c / v[5].c - 1) * 100, hi: Math.max(...wk.map(x => x.h)), lo: Math.min(...wk.map(x => x.l)) });
+    } catch (e) { log('week fx', e.message); }
+  }
+  return out;
+}
+const px = (r, v) => r.fx ? v.toFixed(4) : money(v, r.cur);
+async function weeklyReview() {
+  const n = kyivNow(), rows = await weekStats();
+  if (!rows.length) return null;
+  const best = rows.reduce((a, b) => (b.ch > a.ch ? b : a));
+  return `📅 <b>Підсумки торгового тижня · ${n.d} ${MONTHS[n.m - 1]}</b>\n\n` +
+    rows.map(r => `${r.nm} — ${px(r, r.last)} (${pct(r.ch)} за тиждень)\nМаксимум тижня: ${px(r, r.hi)} · мінімум: ${px(r, r.lo)}`).join('\n\n') +
+    `\n\n🏆 Найкраще за тиждень: ${best.nm.replace(/<\/?b>/g, '')} (${pct(best.ch)})\n\n📈 Подивитися тижневі свічки й намалювати рівні — на <a href="${SITE_URL}">FreeChart</a> (таймфрейм 1Д або 1Т).\n<i>Не є фінансовою порадою.</i>`;
+}
+async function weekAhead() {
+  const n = kyivNow(), rows = await weekStats();
+  let ev = [];
+  try {
+    const cal = await getJSON(CAL_API);
+    const tf = new Intl.DateTimeFormat('uk-UA', { timeZone: POST_TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false });
+    ev = (Array.isArray(cal) ? cal : []).filter(e => e.impact === 'High' && ['USD', 'EUR', 'GBP'].includes(e.country) && Date.parse(e.date) > Date.now())
+      .sort((a, b) => Date.parse(a.date) - Date.parse(b.date)).slice(0, 10).map(e => {
+        const d = new Date(e.date), p = Object.fromEntries(tf.formatToParts(d).map(x => [x.type, x.value]));
+        const wdI = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(new Intl.DateTimeFormat('en-US', { timeZone: POST_TZ, weekday: 'short' }).format(d));
+        return `• ${WD[wdI]} ${p.day}.${p.month}, ${p.hour}:${p.minute} — ${FLAG[e.country] || ''} ${esc(evName(e.title))}${e.forecast ? ` (прогноз ${esc(e.forecast)})` : ''}`;
+      });
+  } catch (e) { log('calendar', e.message); }
+  if (!rows.length && !ev.length) return null;
+  let t = `🗓 <b>Тиждень попереду: що важливо знати</b>\n\n`;
+  if (rows.length) t += `📍 <b>Рівні минулого тижня</b> — ринок часто реагує на них:\n` + rows.map(r => `${r.nm}: ${px(r, r.lo)} – ${px(r, r.hi)} (зараз ${px(r, r.last)})`).join('\n') + '\n\n';
+  if (ev.length) t += `⚡️ <b>Головні події тижня</b> (час київський):\n${ev.join('\n')}\n\nУ ці моменти можлива різка волатильність — постав алерти на рівні заздалегідь.\n\n`;
+  return t + `🔔 Алерти в Telegram і графіки — на <a href="${SITE_URL}">FreeChart</a>\n<i>Не є фінансовою порадою.</i>`;
 }
 function libPost() {
   if (!POSTS.length) return null;
@@ -341,7 +394,14 @@ async function slotTick() {
     if (diff < 0 || diff > 30) continue;
     c.done[key] = true; for (const k of Object.keys(c.done)) if (k.slice(0, 10) < n.date.slice(0, 8) + '01' && Object.keys(c.done).length > 200) delete c.done[k];
     save(); slotBusy = true;
-    try { const text = i === 0 ? await marketPost() : libPost(); await deliver(text, i === 0 ? 'ранковий огляд ' + t : 'пост ' + t); }
+    try {
+      let text, label;
+      if (i === 0 && n.wd === 6) { text = await weeklyReview(); label = 'підсумки тижня'; }
+      else if (i === POST_TIMES.length - 1 && i > 0 && n.wd === 0) { text = await weekAhead(); label = 'тиждень попереду'; }
+      else if (i === 0) { text = await marketPost(); label = 'ранковий огляд ' + t; }
+      else { text = libPost(); label = 'пост ' + t; }
+      await deliver(text, label);
+    }
     catch (e) { log('slot', e.message); } finally { slotBusy = false; }
   }
 }
@@ -362,12 +422,14 @@ async function ownerCmd(chat, text) {
   if (cmd === '/admin') {
     if (!SIGNAL_KEY || text.split(/\s+/)[1] !== SIGNAL_KEY) { sendTg(chat, '⛔ Невірний ключ.'); return true; }
     c.owner = chat; save();
-    sendTg(chat, `✅ Ти власник каналу.\n\nРежим: ${c.auto ? 'автопублікація' : 'чернетки на підтвердження'}.\nРозклад: ${POST_TIMES.join(', ')} (${POST_TZ}).\n\nКоманди:\n/status — стан\n/market — ранковий огляд зараз\n/next — наступний пост зараз\n/auto — публікувати без підтвердження\n/manual — надсилати чернетки мені\n/pause — зупинити розклад\n/resume — увімкнути розклад`);
+    sendTg(chat, `✅ Ти власник каналу.\n\nРежим: ${c.auto ? 'автопублікація' : 'чернетки на підтвердження'}.\nРозклад: щодня ${POST_TIMES.join(', ')} (${POST_TZ}); у суботу зранку — підсумки тижня, у неділю ввечері — огляд на наступний тиждень.\n\nКоманди:\n/status — стан\n/market — ранковий огляд зараз\n/next — наступний пост зараз\n/week — підсумки тижня зараз\n/ahead — огляд на наступний тиждень зараз\n/auto — публікувати без підтвердження\n/manual — надсилати чернетки мені\n/pause — зупинити розклад\n/resume — увімкнути розклад`);
     return true;
   }
   if (!c.owner || chat !== c.owner) return false;
   if (cmd === '/status') { sendTg(chat, `Режим: ${c.auto ? 'автопублікація' : 'чернетки'}${c.paused ? ' (на паузі)' : ''}\nРозклад: ${POST_TIMES.join(', ')} (${POST_TZ})\nКанал: ${CHANNEL_ID || 'не задано'}\nНаступний пост з бібліотеки: ${POSTS.length ? (c.idx % POSTS.length) + 1 : 0} з ${POSTS.length}`); return true; }
   if (cmd === '/market') { const t = await marketPost(); if (!t) sendTg(chat, '⚠️ Не вдалося отримати ціни'); else await deliver(t, 'ранковий огляд', true); return true; }
+  if (cmd === '/week') { const t = await weeklyReview(); if (!t) sendTg(chat, '⚠️ Не вдалося отримати дані'); else await deliver(t, 'підсумки тижня', true); return true; }
+  if (cmd === '/ahead') { const t = await weekAhead(); if (!t) sendTg(chat, '⚠️ Не вдалося отримати дані'); else await deliver(t, 'тиждень попереду', true); return true; }
   if (cmd === '/next') { await deliver(libPost(), 'пост з бібліотеки', true); return true; }
   if (cmd === '/auto') { c.auto = true; save(); sendTg(chat, '🤖 Автопублікація увімкнена: пости виходитимуть у канал за розкладом без підтвердження.'); return true; }
   if (cmd === '/manual') { c.auto = false; save(); sendTg(chat, '📝 Чернетки: перед публікацією я надсилатиму пост тобі на підтвердження.'); return true; }
