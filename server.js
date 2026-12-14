@@ -24,6 +24,11 @@ const POST_TIMES = (process.env.POST_TIMES || '09:00,19:00').split(',').map(x =>
 const POST_TZ = process.env.POST_TZ || 'Europe/Kyiv';
 let POSTS = []; try { POSTS = require('./posts.js'); } catch (e) { console.log('posts.js not found'); }
 const CHECK_MS = +process.env.CHECK_MS || 15000;
+const envAny = (...k) => { for (const x of k) if (process.env[x]) return process.env[x].trim(); return ''; };
+const CAP_KEY = envAny('CAP_API_KEY', 'CAPITAL_API_KEY', 'CAP_KEY');
+const CAP_ID = envAny('CAP_IDENTIFIER', 'CAP_LOGIN', 'CAP_EMAIL', 'CAPITAL_IDENTIFIER', 'CAPITAL_LOGIN', 'CAPITAL_EMAIL');
+const CAP_PASS = envAny('CAP_PASSWORD', 'CAP_PASS', 'CAPITAL_PASSWORD');
+const CAP_API = (process.env.CAP_API || (/^(0|false|no|live)$/i.test(process.env.CAP_DEMO || '') ? 'https://api-capital.backend-capital.com' : 'https://demo-api-capital.backend-capital.com')).replace(/\/$/, '');
 const MAX_ALERTS = 200, MAX_SYNC = 2 * 1024 * 1024;
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -94,8 +99,9 @@ const tr = lang => T[lang] || T[(lang || '').slice(0, 2)] || (['ru', 'uk'].inclu
 
 // ---------- symbols & formatting ----------
 const isSt = s => s.startsWith('S:');
+const isIx = s => s.startsWith('I:');
 const isFx = s => s.includes('/');
-const label = s => isSt(s) ? s.slice(2) : isFx(s) ? s : s.replace(/(USDT|USDC|FDUSD|BTC|ETH|EUR|BNB)$/, '/$1');
+const label = s => isSt(s) || isIx(s) ? s.slice(2) : isFx(s) ? s : s.replace(/(USDT|USDC|FDUSD|BTC|ETH|EUR|BNB)$/, '/$1');
 function fmt(p) {
   if (p == null || !isFinite(p)) return '—';
   const d = p < 0.01 ? 7 : p < 1 ? 5 : p < 20 ? 4 : 2;
@@ -146,9 +152,83 @@ async function td(pathName, params) {
   return p;
 }
 
+// ---------- Capital.com: stock indices (GER40, NAS100 ...) ----------
+// name on the site -> [epic candidates, search term]
+const IDX = {
+  GER40: [['DE40', 'GER40'], 'Germany 40'], NAS100: [['US100', 'NAS100'], 'US Tech 100'], US500: [['US500', 'SPX500'], 'US 500'],
+  US30: [['US30', 'DJ30'], 'Wall Street'], UK100: [['UK100', 'FTSE100'], 'UK 100'], JP225: [['J225', 'JP225'], 'Japan 225'],
+  FRA40: [['FR40', 'FRA40'], 'France 40'], EU50: [['EU50', 'EU STOCKS 50'], 'Euro Stocks 50'], AUS200: [['AU200', 'AUS200'], 'Australia 200'],
+  HK50: [['HK50', 'HK 50'], 'Hong Kong 50'], US2000: [['RTY', 'US2000'], 'US Russell 2000'], VIX: [['VIX'], 'Volatility Index'],
+};
+const CAP_RES = { '1m': 'MINUTE', '5m': 'MINUTE_5', '15m': 'MINUTE_15', '1h': 'HOUR', '4h': 'HOUR_4', '1d': 'DAY', '1w': 'WEEK' };
+const CAP_TTL = { '1m': 15e3, '5m': 25e3, '15m': 30e3, '1h': 45e3, '4h': 60e3, '1d': 120e3, '1w': 600e3 };
+const capOn = () => !!(CAP_KEY && CAP_ID && CAP_PASS);
+let capSess = null, capLogin = null, capErr = '';
+const epics = {};
+async function capSession(force) {
+  if (!capOn()) throw Object.assign(new Error('indices are not configured on the server'), { status: 503 });
+  if (!force && capSess && Date.now() - capSess.used < 8 * 60e3) return capSess;
+  if (capLogin) return capLogin;
+  capLogin = (async () => {
+    try {
+      const r = await fetch(CAP_API + '/api/v1/session', { method: 'POST', headers: { 'X-CAP-API-KEY': CAP_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({ identifier: CAP_ID, password: CAP_PASS, encryptedPassword: false }), signal: AbortSignal.timeout(15000) });
+      if (!r.ok) { capErr = 'login HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200); throw Object.assign(new Error('Capital.com login failed'), { status: 502 }); }
+      capSess = { cst: r.headers.get('cst'), xst: r.headers.get('x-security-token'), used: Date.now() }; capErr = '';
+      log('capital: session ok'); return capSess;
+    } finally { capLogin = null; }
+  })();
+  return capLogin;
+}
+async function capGet(pathQ, retry = true) {
+  const S = await capSession();
+  const r = await fetch(CAP_API + pathQ, { headers: { CST: S.cst, 'X-SECURITY-TOKEN': S.xst }, signal: AbortSignal.timeout(15000) });
+  if ((r.status === 401 || r.status === 403) && retry) { capSess = null; return capGet(pathQ, false); }
+  const t = await r.text(); let j; try { j = JSON.parse(t); } catch (e) { j = { raw: t.slice(0, 200) }; }
+  if (!r.ok) throw Object.assign(new Error('Capital.com HTTP ' + r.status), { status: r.status === 404 ? 404 : 502, body: j });
+  S.used = Date.now(); return j;
+}
+async function epicOf(name) {
+  if (epics[name]) return epics[name];
+  const d = IDX[name]; if (!d) throw Object.assign(new Error('unknown index'), { status: 404 });
+  for (const e of d[0]) { try { const j = await capGet('/api/v1/markets/' + encodeURIComponent(e)); if (j && (j.instrument || j.snapshot)) return (epics[name] = e); } catch (x) { if (x.status !== 404) throw x; } }
+  const j = await capGet('/api/v1/markets?searchTerm=' + encodeURIComponent(d[1]));
+  const m = (j.markets || []).find(x => /INDICES/i.test(x.instrumentType || '')) || (j.markets || [])[0];
+  if (!m) throw Object.assign(new Error('index not found at Capital.com'), { status: 404 });
+  return (epics[name] = m.epic);
+}
+const capCache = new Map(), capWait = new Map();
+const mid = o => o ? (o.bid != null ? +o.bid : +o.ask) : NaN;   // bid, like broker charts
+async function ixBars(name, tf, n) {
+  const res = CAP_RES[tf]; if (!res) throw Object.assign(new Error('bad timeframe'), { status: 400 });
+  n = Math.min(1000, Math.max(2, +n || 300));
+  const key = name + '|' + tf + '|' + n, c = capCache.get(key);
+  if (c && Date.now() - c.t < (CAP_TTL[tf] || 60e3)) return c.v;
+  if (capWait.has(key)) return capWait.get(key);
+  const p = (async () => {
+    try {
+      const j = await capGet(`/api/v1/prices/${encodeURIComponent(await epicOf(name))}?resolution=${res}&max=${n}`);
+      const v = (j.prices || []).map(x => ({ time: Math.floor(Date.parse((x.snapshotTimeUTC || x.snapshotTime) + (/Z$/.test(x.snapshotTimeUTC || '') ? '' : 'Z')) / 1000),
+        open: mid(x.openPrice), high: mid(x.highPrice), low: mid(x.lowPrice), close: mid(x.closePrice), volume: +x.lastTradedVolume || 0 }))
+        .filter(b => isFinite(b.time) && isFinite(b.close)).sort((a, b) => a.time - b.time);
+      capCache.set(key, { t: Date.now(), v }); if (capCache.size > 500) capCache.delete(capCache.keys().next().value);
+      return v;
+    } catch (e) { if (c) return c.v; throw e; } finally { capWait.delete(key); }
+  })();
+  capWait.set(key, p); return p;
+}
+async function ixQuote(name) {
+  const d = await ixBars(name, '1d', 3); const m = await ixBars(name, '1m', 2).catch(() => null);
+  if (!d.length) return null;
+  const last = (m && m.length ? m[m.length - 1].close : d[d.length - 1].close), prev = d.length > 1 ? d[d.length - 2].close : d[0].open;
+  return { p: last, c: prev ? (last / prev - 1) * 100 : 0 };
+}
+
 // ---------- prices for alerts ----------
 async function prices(syms) {
   const out = {};
+  for (const s of syms.filter(isIx)) { try { const q = await ixQuote(s.slice(2)); if (q) out[s] = q.p; } catch (e) { log('ix price', s, e.message); } }
+  syms = syms.filter(s => !isIx(s));
   const cr = syms.filter(s => !isFx(s) && !isSt(s)), other = syms.filter(s => isFx(s) || isSt(s));
   if (cr.length) {
     for (let i = 0; i < cr.length; i += 100) {
@@ -186,7 +266,7 @@ async function checkAlerts() {
     if (!active.length) return;
     let syms = [...new Set(active.map(x => x[1].sym))];
     const tdTime = Date.now() - lastTdCheck > 60000;
-    if (!tdTime) syms = syms.filter(s => !isFx(s) && !isSt(s)); else if (syms.some(s => isFx(s) || isSt(s))) lastTdCheck = Date.now();
+    if (!tdTime) syms = syms.filter(s => !isFx(s) && !isSt(s) && !isIx(s)); else if (syms.some(s => isFx(s) || isSt(s))) lastTdCheck = Date.now();
     if (!syms.length) return;
     const px = await prices(syms);
     let changed = false;
@@ -461,7 +541,7 @@ function body(req) {
     req.on('error', bad);
   });
 }
-const SYM_RE = /^(S:[A-Z0-9.\-]{1,12}|[A-Z]{2,6}\/[A-Z]{2,6}|[A-Z0-9]{3,20})$/;
+const SYM_RE = /^(S:[A-Z0-9.\-]{1,12}|I:[A-Z0-9]{2,8}|[A-Z]{2,6}\/[A-Z]{2,6}|[A-Z0-9]{3,20})$/;
 const pubAlert = a => ({ id: a.id, sym: a.sym, price: a.price, dir: a.dir, created: a.created, fired: a.fired || null, last: a.last ?? null });
 
 const pubSig = x => ({ id: x.id, sym: x.sym, side: x.side, price: x.price, sl: x.sl, tp: x.tp, tf: x.tf, note: x.note, time: x.time });
@@ -498,7 +578,18 @@ const routes = {
     const sym = String(q.get('sym') || '').toUpperCase(), all = db.signals || [];
     return { signals: (sym ? all.filter(x => x.sym === sym) : all).slice(-50).map(pubSig) };
   },
-  'GET /api/health': async () => ({ ok: true, bot: botName || null, td: !!TD_KEY, volume: VOLUME || null, data: DATA_DIR, time: Date.now() }),
+  'GET /api/ix/bars': async q => {
+    const name = String(q.get('sym') || '').toUpperCase().replace(/^I:/, '');
+    if (!IDX[name]) throw Object.assign(new Error('unknown index'), { status: 404 });
+    return { sym: 'I:' + name, bars: await ixBars(name, String(q.get('tf') || '1h'), +q.get('n') || 300) };
+  },
+  'GET /api/ix/quote': async q => {
+    const names = String(q.get('syms') || '').toUpperCase().split(',').map(x => x.replace(/^I:/, '')).filter(x => IDX[x]).slice(0, 20);
+    const out = {}; for (const n of names) { try { const v = await ixQuote(n); if (v) out['I:' + n] = v; } catch (e) {} }
+    return out;
+  },
+  'GET /api/ix/list': async () => ({ on: capOn(), list: Object.keys(IDX).map(k => ({ sym: 'I:' + k, name: IDX[k][1] })) }),
+  'GET /api/health': async () => ({ ok: true, bot: botName || null, td: !!TD_KEY, ix: capOn() ? (capErr ? 'error: ' + capErr : capSess ? 'ok' : 'configured') : false, volume: VOLUME || null, data: DATA_DIR, time: Date.now() }),
   'POST /api/link': async (q, b) => {
     const uid = b.uid; if (typeof uid !== 'string' || uid.length < 16 || uid.length > 80) throw Object.assign(new Error('bad uid'), { status: 400 });
     if (!BOT_TOKEN || !botName) throw Object.assign(new Error('bot is not configured'), { status: 503 });
@@ -587,7 +678,8 @@ const server = http.createServer(async (req, res) => {
     send(res, e.status || 500, { error: e.message, ...(e.body && e.body.message ? { message: e.body.message } : {}) }, req);
   }
 });
-server.listen(PORT, () => log('listening on', PORT, '| data', DATA_DIR, '| td', !!TD_KEY));
+server.listen(PORT, () => log('listening on', PORT, '| data', DATA_DIR, '| td', !!TD_KEY, '| indices', capOn() ? CAP_API : 'off'));
+if (capOn()) setTimeout(() => capSession().catch(e => log('capital', e.message, capErr)), 2000);
 setInterval(checkAlerts, CHECK_MS);
 poll();
 process.on('SIGTERM', () => { try { fs.writeFileSync(FILE, JSON.stringify(db)); } catch (e) {} process.exit(0); });
