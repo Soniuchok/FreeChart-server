@@ -224,6 +224,79 @@ async function ixQuote(name) {
   return { p: last, c: prev ? (last / prev - 1) * 100 : 0 };
 }
 
+// ---------- live ticks: Capital.com WebSocket -> browsers via Server-Sent Events ----------
+// site symbol -> Capital epic (indices, forex, metals, US stocks); verified once via REST
+const METAL = { 'XAU/USD': 'GOLD', 'XAG/USD': 'SILVER', 'XPT/USD': 'PLATINUM', 'XPD/USD': 'PALLADIUM' };
+const epicCand = sym => isIx(sym) ? null : METAL[sym] ? [METAL[sym]] : isFx(sym) ? [sym.replace('/', '')] : isSt(sym) ? [sym.slice(2)] : null;
+const liveEpic = {}, epicSym = {};          // sym -> epic|false ; epic -> Set(sym)
+async function liveEpicOf(sym) {
+  if (sym in liveEpic) return liveEpic[sym];
+  let e = false;
+  try {
+    if (isIx(sym)) e = await epicOf(sym.slice(2));
+    else for (const c of epicCand(sym) || []) {
+      try { const j = await capGet('/api/v1/markets/' + encodeURIComponent(c)); if (j && j.snapshot) { e = c; break; } } catch (x) { if (x.status !== 404) throw x; }
+    }
+  } catch (x) { return false; }            // temporary error: try again next time
+  liveEpic[sym] = e;
+  if (e) (epicSym[e] = epicSym[e] || new Set()).add(sym);
+  return e;
+}
+const clients = new Set();                   // {res, syms:Set}
+const lastQ = {};                            // sym -> {p,t}
+let cws = null, cwsReady = false, cwsSubs = new Set(), cwsPing = null, cwsBackoff = 1000;
+function wantedEpics() { const s = new Set(); for (const c of clients) for (const y of c.syms) if (liveEpic[y]) s.add(liveEpic[y]); return s; }
+function cwsSend(dest, payload) {
+  if (!cws || !cwsReady || !capSess) return;
+  cws.send(JSON.stringify({ destination: dest, correlationId: String(Date.now() % 1e9), cst: capSess.cst, securityToken: capSess.xst, ...(payload ? { payload } : {}) }));
+}
+function cwsSync() {
+  const want = wantedEpics();
+  if (!want.size) return;
+  if (!cws) return cwsOpen();
+  const add = [...want].filter(e => !cwsSubs.has(e));
+  for (let i = 0; i < add.length; i += 40) { cwsSend('marketData.subscribe', { epics: add.slice(i, i + 40) }); }
+  add.forEach(e => cwsSubs.add(e));
+}
+async function cwsOpen() {
+  if (cws || typeof WebSocket === 'undefined' || !capOn()) return;
+  try { await capSession(); } catch (e) { return setTimeout(cwsOpen, 15000); }
+  cws = new WebSocket(process.env.CAP_WS || 'wss://api-streaming-capital.backend-capital.com/connect');
+  cwsReady = false; cwsSubs = new Set();
+  cws.onopen = () => { cwsReady = true; cwsBackoff = 1000; log('capital stream: open'); cwsSync();
+    clearInterval(cwsPing); cwsPing = setInterval(() => { cwsSend('ping'); if (capSess) capSess.used = Date.now(); }, 120e3); };
+  cws.onmessage = ev => {
+    let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.destination === 'quote' && m.payload) {
+      const q = m.payload, syms = epicSym[q.epic]; if (!syms) return;
+      const price = q.bid != null ? +q.bid : +q.ofr, t = +q.timestamp || Date.now();
+      if (!isFinite(price)) return;
+      for (const sym of syms) {
+        const L = lastQ[sym]; if (L && L.p === price && t - L.t < 1000) continue;
+        lastQ[sym] = { p: price, t };
+        const line = `data: ${JSON.stringify({ s: sym, p: price, t })}\n\n`;
+        for (const c of clients) if (c.syms.has(sym)) { try { c.res.write(line); } catch (e) {} }
+      }
+    } else if (m.status && m.status !== 'OK') { log('capital stream:', JSON.stringify(m).slice(0, 200)); if (/session|token|auth/i.test(JSON.stringify(m))) { capSess = null; try { cws.close(); } catch (e) {} } }
+  };
+  cws.onclose = cws.onerror = () => {
+    if (!cws) return; cws = null; cwsReady = false; clearInterval(cwsPing);
+    if (clients.size) { setTimeout(cwsOpen, cwsBackoff); cwsBackoff = Math.min(60e3, cwsBackoff * 2); }
+  };
+}
+async function liveSSE(req, res, u) {
+  const syms = String(u.searchParams.get('syms') || '').split(',').map(x => x.trim().toUpperCase()).filter(x => SYM_RE.test(x)).slice(0, 20);
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive',
+    'access-control-allow-origin': '*', 'x-accel-buffering': 'no' });
+  res.write('retry: 3000\n\n');
+  const c = { res, syms: new Set() }; clients.add(c);
+  const hb = setInterval(() => { try { res.write(': hb\n\n'); } catch (e) {} }, 20000);
+  req.on('close', () => { clearInterval(hb); clients.delete(c); if (!clients.size && cws) setTimeout(() => { if (!clients.size && cws) { try { cws.close(); } catch (e) {} } }, 60e3); });
+  for (const y of syms) { if (await liveEpicOf(y)) { c.syms.add(y); if (lastQ[y]) res.write(`data: ${JSON.stringify({ s: y, ...lastQ[y] })}\n\n`); } }
+  res.write(`event: ok\ndata: ${JSON.stringify([...c.syms])}\n\n`);
+  cwsSync();
+}
+
 // ---------- prices for alerts ----------
 async function prices(syms) {
   const out = {};
@@ -589,7 +662,7 @@ const routes = {
     return out;
   },
   'GET /api/ix/list': async () => ({ on: capOn(), list: Object.keys(IDX).map(k => ({ sym: 'I:' + k, name: IDX[k][1] })) }),
-  'GET /api/health': async () => ({ ok: true, bot: botName || null, td: !!TD_KEY, ix: capOn() ? (capErr ? 'error: ' + capErr : capSess ? 'ok' : 'configured') : false, volume: VOLUME || null, data: DATA_DIR, time: Date.now() }),
+  'GET /api/health': async () => ({ ok: true, bot: botName || null, td: !!TD_KEY, ix: capOn() ? (capErr ? 'error: ' + capErr : capSess ? 'ok' : 'configured') : false, live: { stream: !!cwsReady, clients: clients.size, epics: cwsSubs.size }, volume: VOLUME || null, data: DATA_DIR, time: Date.now() }),
   'POST /api/link': async (q, b) => {
     const uid = b.uid; if (typeof uid !== 'string' || uid.length < 16 || uid.length > 80) throw Object.assign(new Error('bad uid'), { status: 400 });
     if (!BOT_TOKEN || !botName) throw Object.assign(new Error('bot is not configured'), { status: 503 });
@@ -670,6 +743,7 @@ const server = http.createServer(async (req, res) => {
       if (params.outputsize) params.outputsize = String(Math.min(5000, Math.max(1, +params.outputsize || 30)));
       return send(res, 200, await td(p, params), req);
     }
+    if (req.method === 'GET' && u.pathname === '/api/live') return liveSSE(req, res, u);
     const h = routes[req.method + ' ' + u.pathname];
     if (!h) return send(res, 404, { error: 'not found' }, req);
     const b = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await body(req) : {};
