@@ -161,6 +161,7 @@ const IDX = {
   HK50: [['HK50', 'HK 50'], 'Hong Kong 50'], US2000: [['RTY', 'US2000'], 'US Russell 2000'], VIX: [['VIX'], 'Volatility Index'],
 };
 const CAP_RES = { '1m': 'MINUTE', '5m': 'MINUTE_5', '15m': 'MINUTE_15', '1h': 'HOUR', '4h': 'HOUR_4', '1d': 'DAY', '1w': 'WEEK' };
+const TF_SEC = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
 const CAP_TTL = { '1m': 15e3, '5m': 25e3, '15m': 30e3, '1h': 45e3, '4h': 60e3, '1d': 120e3, '1w': 600e3 };
 const capOn = () => !!(CAP_KEY && CAP_ID && CAP_PASS);
 let capSess = null, capLogin = null, capErr = '';
@@ -201,16 +202,28 @@ const capCache = new Map(), capWait = new Map();
 const mid = o => o ? (o.bid != null ? +o.bid : +o.ask) : NaN;   // bid, like broker charts
 async function ixBars(name, tf, n) {
   const res = CAP_RES[tf]; if (!res) throw Object.assign(new Error('bad timeframe'), { status: 400 });
-  n = Math.min(1000, Math.max(2, +n || 300));
+  n = Math.min(3000, Math.max(2, +n || 300));
   const key = name + '|' + tf + '|' + n, c = capCache.get(key);
   if (c && Date.now() - c.t < (CAP_TTL[tf] || 60e3)) return c.v;
   if (capWait.has(key)) return capWait.get(key);
   const p = (async () => {
     try {
-      const j = await capGet(`/api/v1/prices/${encodeURIComponent(await epicOf(name))}?resolution=${res}&max=${n}`);
-      const v = (j.prices || []).map(x => ({ time: Math.floor(Date.parse((x.snapshotTimeUTC || x.snapshotTime) + (/Z$/.test(x.snapshotTimeUTC || '') ? '' : 'Z')) / 1000),
+      // Capital.com returns at most 1000 candles per call: take the latest page, then step back with from/to windows
+      const epic = encodeURIComponent(await epicOf(name)), step = TF_SEC[tf] || 60, iso = t => new Date(t * 1000).toISOString().slice(0, 19);
+      const conv = j => (j.prices || []).map(x => ({ time: Math.floor(Date.parse((x.snapshotTimeUTC || x.snapshotTime) + (/Z$/.test(x.snapshotTimeUTC || '') ? '' : 'Z')) / 1000),
         open: mid(x.openPrice), high: mid(x.highPrice), low: mid(x.lowPrice), close: mid(x.closePrice), volume: +x.lastTradedVolume || 0 }))
-        .filter(b => isFinite(b.time) && isFinite(b.close)).sort((a, b) => a.time - b.time);
+        .filter(b => isFinite(b.time) && isFinite(b.close));
+      let v = conv(await capGet(`/api/v1/prices/${epic}?resolution=${res}&max=${Math.min(1000, n)}`)).sort((a, b) => a.time - b.time);
+      let cur = v.length ? v[0].time : 0, empty = 0;
+      for (let k = 0; k < 10 && cur && v.length < n && empty < 3; k++) {
+        const to = cur - 1, from = to - 999 * step;
+        let more = [];
+        try { more = conv(await capGet(`/api/v1/prices/${epic}?resolution=${res}&max=1000&from=${iso(from)}&to=${iso(to)}`)); }
+        catch (e) { if (e.status !== 404 && e.status !== 400) break; }
+        more = more.filter(b => b.time < v[0].time).sort((a, b) => a.time - b.time);
+        if (more.length) { v = more.concat(v); cur = v[0].time; empty = 0; } else { cur = from; empty++; }   // a window with no candles (weekend, holiday): keep stepping back
+      }
+      v = v.slice(-n);
       capCache.set(key, { t: Date.now(), v }); if (capCache.size > 500) capCache.delete(capCache.keys().next().value);
       return v;
     } catch (e) { if (c) return c.v; throw e; } finally { capWait.delete(key); }
